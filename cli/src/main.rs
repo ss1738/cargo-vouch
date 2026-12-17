@@ -184,9 +184,13 @@ fn realistic_cond(expr: &str, s: &str) -> Option<String> {
 }
 /// Per-mode wall-clock cap. Kani can run for minutes on adapter-heavy functions;
 /// past this we report ⏱️ INCONCLUSIVE rather than hang a CI job forever.
-const TIMEOUT_SECS: u64 = 120;
+/// 600s covers iterator reductions such as `.iter().max()/.min().unwrap()` on a
+/// bounded slice: measured ~504s for `spread` on Kani 0.67 / CBMC CaDiCaL.
+const TIMEOUT_SECS: u64 = 600;
 /// Upper bound on a whole-file run's budget (per mode), so a big file stays bounded.
-const TIMEOUT_MAX_SECS: u64 = 600;
+/// Multi-function dogfood files share one `cargo kani` invocation, so the cap must
+/// cover the slowest harness plus its siblings.
+const TIMEOUT_MAX_SECS: u64 = 2400;
 const SCALARS: &[&str] = &[
     "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "bool",
 ];
@@ -296,8 +300,10 @@ fn map_input(
     if let syn::Type::Reference(r) = ty {
         if let syn::Type::Path(tp) = &*r.elem {
             if tp.path.is_ident("str") {
-                let line =
-                    format!("    let {name}: String = any_bounded_string({});", str_bound());
+                let line = format!(
+                    "    let {name}: String = any_bounded_string({});",
+                    str_bound()
+                );
                 return Some((line, format!("&{name}")));
             }
         }
@@ -352,7 +358,10 @@ fn map_input(
     let (base, args) = path_head(ty)?;
     match (base.as_str(), args.as_slice()) {
         ("String", []) => {
-            let line = format!("    let {name}: String = any_bounded_string({});", str_bound());
+            let line = format!(
+                "    let {name}: String = any_bounded_string({});",
+                str_bound()
+            );
             Some((line, name.to_string()))
         }
         ("Vec", [inner]) => match scalar_int(inner) {
@@ -369,7 +378,8 @@ fn map_input(
                 let mut line = format!("    let {name}: {tystr} = kani::any();");
                 if realistic {
                     if let Some(cond) = realistic_cond("v", &et) {
-                        line += &format!("\n    if let Some(v) = {name} {{ kani::assume({cond}); }}");
+                        line +=
+                            &format!("\n    if let Some(v) = {name} {{ kani::assume({cond}); }}");
                     }
                 }
                 return Some((line, name.to_string()));
@@ -449,7 +459,10 @@ fn synth_struct(
     types: &Types,
 ) -> Option<(String, String)> {
     match fields {
-        syn::Fields::Unit => Some((format!("    let {name}: {base} = {base};"), name.to_string())),
+        syn::Fields::Unit => Some((
+            format!("    let {name}: {base} = {base};"),
+            name.to_string(),
+        )),
         syn::Fields::Named(nm) => {
             let mut lines = Vec::new();
             let mut inits = Vec::new();
@@ -511,7 +524,12 @@ fn bind_owned(local: &str, ty: &syn::Type, realistic: bool, types: &Types) -> Op
 /// this path unrolls up to `bound()` element slots, each a freshly-synthesized value
 /// pushed only when the symbolic length reaches it — giving vectors of length 0..bound
 /// with arbitrary supported elements. None if the element type isn't ownable.
-fn synth_vec(name: &str, inner: &syn::Type, realistic: bool, types: &Types) -> Option<(String, String)> {
+fn synth_vec(
+    name: &str,
+    inner: &syn::Type,
+    realistic: bool,
+    types: &Types,
+) -> Option<(String, String)> {
     let ity = quote!(#inner).to_string().replace(' ', "");
     let b = bound();
     let mut lines = vec![
@@ -666,7 +684,24 @@ fn harness_for(
             syn::FnArg::Receiver(_) => return Err(format!("`{name}` is a method (self)")),
         }
     }
-    let call = args.join(", ");
+    // `--prove` asserts over the original input names after the call. Owned
+    // arguments (`Vec`, `String`, structs) would otherwise be moved, so the
+    // postcondition could not compile (`double_all(xs)` then `xs.len()`).
+    // Clone owned values into the call; by-ref args stay borrowed.
+    let call = if postcond.is_some() {
+        args.iter()
+            .map(|a| {
+                if a.starts_with('&') {
+                    a.clone()
+                } else {
+                    format!("{a}.clone()")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        args.join(", ")
+    };
     let tail = match postcond {
         Some(expr) => format!(
             "    let result = {name}({call});\n    kani::assert({expr}, \"vouch postcondition\");\n    let _ = &result;"
@@ -767,14 +802,39 @@ fn build_all(src: &str, realistic: bool) -> Result<(FnStatuses, String), String>
 /// Run `cargo kani` in `dir`, draining stdout+stderr on threads (so a full pipe
 /// buffer can't deadlock the child) and killing it past `TIMEOUT_SECS`.
 /// Returns None if the run timed out or couldn't start.
-fn kani_output(dir: &PathBuf, timeout_secs: u64) -> Option<String> {
-    let mut child = Command::new("cargo")
-        .arg("kani")
+/// Runs `cargo kani` to completion or timeout. Returns the combined stdout+stderr
+/// together with whether the process itself exited cleanly — a non-zero exit
+/// (compiler crash, internal Kani error, OOM, etc.) is never silently folded into
+/// a passing result; the caller uses this to distinguish "the tool failed" from
+/// "the tool ran and reported an inconclusive/failed proof".
+fn kill_kani_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    // `cargo kani` spawns cargo-kani/CBMC grandchildren. Killing only the
+    // immediate child leaves CBMC running and can starve later proofs.
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn kani_output(dir: &PathBuf, timeout_secs: u64) -> Option<(String, bool)> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("kani")
         .current_dir(dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
     let mut so = child.stdout.take()?;
     let mut se = child.stderr.take()?;
     let ho = thread::spawn(move || {
@@ -788,21 +848,32 @@ fn kani_output(dir: &PathBuf, timeout_secs: u64) -> Option<String> {
         s
     });
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > Duration::from_secs(timeout_secs) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_kani_tree(&mut child);
                     return None; // timed out — pipes hit EOF, reader threads unblock
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            Err(_) => return None,
+            Err(_) => {
+                kill_kani_tree(&mut child);
+                return None;
+            }
         }
-    }
-    Some(ho.join().unwrap_or_default() + &he.join().unwrap_or_default())
+    };
+    let text = ho.join().unwrap_or_default() + &he.join().unwrap_or_default();
+    Some((text, status.success()))
+}
+
+#[derive(Clone, Debug)]
+struct ParsedHarnessResult {
+    failed: bool,
+    checks: Vec<String>,
+    /// Set only after Kani emitted a terminal VERIFICATION line for this harness.
+    completed: bool,
 }
 
 fn run_kani(
@@ -810,7 +881,7 @@ fn run_kani(
     name: &str,
     lib: &str,
     timeout_secs: u64,
-) -> Option<BTreeMap<String, (bool, Vec<String>)>> {
+) -> Option<BTreeMap<String, ParsedHarnessResult>> {
     fs::create_dir_all(dir.join("src")).ok();
     fs::write(
         dir.join("Cargo.toml"),
@@ -818,7 +889,7 @@ fn run_kani(
     )
     .ok();
     fs::write(dir.join("src/lib.rs"), lib).ok();
-    let text = kani_output(dir, timeout_secs)?;
+    let (text, tool_succeeded) = kani_output(dir, timeout_secs)?;
     let mut res = BTreeMap::new();
     let mut cur = String::new();
     for ln in text.lines() {
@@ -828,17 +899,33 @@ fn run_kani(
                 .next()
                 .unwrap_or("")
                 .to_string();
-            res.insert(cur.clone(), (false, Vec::new()));
+            res.insert(
+                cur.clone(),
+                ParsedHarnessResult {
+                    failed: false,
+                    checks: Vec::new(),
+                    completed: false,
+                },
+            );
         } else if !cur.is_empty() && ln.contains("Failed Checks:") {
             if let Some(e) = res.get_mut(&cur) {
                 let msg = ln.split("Failed Checks:").nth(1).unwrap_or("").trim();
-                e.1.push(humanize_check(msg));
+                e.checks.push(humanize_check(msg));
             }
         } else if !cur.is_empty() && ln.contains("VERIFICATION:-") {
             if let Some(e) = res.get_mut(&cur) {
-                e.0 = ln.contains("FAILED");
+                e.failed = ln.contains("FAILED");
+                e.completed = true;
             }
         }
+    }
+    // `cargo kani` exited non-zero (compiler crash, internal error, OOM) and no
+    // harness reached a terminal VERIFICATION line — there is nothing usable here.
+    // Treat it exactly like a timeout: the whole run is absent, not partially
+    // trusted, so `classify` falls through to Inconclusive rather than risking a
+    // stray crash-dump string being misread as a real verdict line.
+    if !tool_succeeded && !res.values().any(|r| r.completed) {
+        return None;
     }
     Some(res)
 }
@@ -953,8 +1040,32 @@ mod tests {
     #[test]
     fn postcondition_binds_result_and_asserts() {
         let (_, lib) = build("fn h(a: i32) -> i32 { a }", true, Some("result >= a")).unwrap();
-        assert!(lib.contains("let result = h(a);"));
+        assert!(lib.contains("let result = h(a.clone());"));
         assert!(lib.contains(r#"kani::assert(result >= a, "vouch postcondition");"#));
+    }
+
+    #[test]
+    fn prove_clones_owned_vec_so_postcondition_can_use_inputs() {
+        let (_, lib) = build(
+            "fn double_all(xs: Vec<i32>) -> Vec<i32> { xs }",
+            true,
+            Some("result.len() == xs.len()"),
+        )
+        .unwrap();
+        assert!(lib.contains("let result = double_all(xs.clone());"));
+        assert!(lib.contains(r#"kani::assert(result.len() == xs.len(), "vouch postcondition");"#));
+    }
+
+    #[test]
+    fn prove_keeps_slice_inputs_borrowed() {
+        let (_, lib) = build(
+            "fn n(xs: &[i32]) -> usize { xs.len() }",
+            true,
+            Some("result == xs.len()"),
+        )
+        .unwrap();
+        assert!(lib.contains("let result = n(&xs);"));
+        assert!(!lib.contains("n((&xs).clone())"));
     }
 
     #[test]
@@ -1026,28 +1137,46 @@ mod tests {
             let ty = syn::parse_str(t).unwrap();
             let (line, arg) = map_input("x", &ty, true, &no_types()).unwrap();
             assert!(line.contains(&format!("let x: {t} = kani::any();")));
-            assert!(!line.contains("assume"), "floats must not get a realistic clamp");
+            assert!(
+                !line.contains("assume"),
+                "floats must not get a realistic clamp"
+            );
             assert_eq!(arg, "x");
         }
         // a float field inside a struct is synthesized too.
-        assert!(build("struct S { a: f32, b: i32 }\nfn f(s: S) -> f32 { s.a }", false, None).is_ok());
+        assert!(build(
+            "struct S { a: f32, b: i32 }\nfn f(s: S) -> f32 { s.a }",
+            false,
+            None
+        )
+        .is_ok());
     }
 
     #[test]
     fn strict_only_nonoverflow_failure_is_inconclusive_not_unguarded() {
-        use super::{classify, Verdict};
-        use std::collections::BTreeMap;
+        use super::{classify, KaniMap, ParsedHarnessResult, Verdict};
         use std::path::PathBuf;
         let dir = PathBuf::from("/nonexistent"); // never read: only the Bug branch shells out
-        // Strict fails on a non-overflow panic, realistic clean → must NOT be UNGUARDED
-        // (that would claim "safe on normal input" for a real unwrap panic).
-        let mut strict: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
-        let mut real: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+                                                 // Strict fails on a non-overflow panic, realistic clean → must NOT be UNGUARDED
+                                                 // (that would claim "safe on normal input" for a real unwrap panic).
+        let mut strict = KaniMap::new();
+        let mut real = KaniMap::new();
         strict.insert(
             "f".into(),
-            (true, vec!["called `Option::unwrap()` on a `None` value".into()]),
+            ParsedHarnessResult {
+                failed: true,
+                checks: vec!["called `Option::unwrap()` on a `None` value".into()],
+                completed: true,
+            },
         );
-        real.insert("f".into(), (false, vec![]));
+        real.insert(
+            "f".into(),
+            ParsedHarnessResult {
+                failed: false,
+                checks: vec![],
+                completed: true,
+            },
+        );
         assert!(matches!(
             classify("f", &dir, &strict, &real, LenHint::Str),
             Verdict::Inconclusive
@@ -1055,9 +1184,20 @@ mod tests {
         // But a strict-only integer OVERFLOW is still legitimately UNGUARDED.
         strict.insert(
             "g".into(),
-            (true, vec!["attempt to multiply with overflow".into()]),
+            ParsedHarnessResult {
+                failed: true,
+                checks: vec!["attempt to multiply with overflow".into()],
+                completed: true,
+            },
         );
-        real.insert("g".into(), (false, vec![]));
+        real.insert(
+            "g".into(),
+            ParsedHarnessResult {
+                failed: false,
+                checks: vec![],
+                completed: true,
+            },
+        );
         assert!(matches!(
             classify("g", &dir, &strict, &real, LenHint::Vector),
             Verdict::Unguarded(_)
@@ -1104,11 +1244,17 @@ mod tests {
     fn loop_heavy_functions_are_detected() {
         use super::is_loop_heavy;
         let f = |s: &str| is_loop_heavy(&syn::parse_str(s).unwrap());
-        assert!(f("fn a(n: i32) -> i32 { let mut x = 0; while x < n { x += 1; } x }"));
-        assert!(f("fn b(v: Vec<i32>) -> i32 { let mut s = 0; for x in v { s += x; } s }"));
+        assert!(f(
+            "fn a(n: i32) -> i32 { let mut x = 0; while x < n { x += 1; } x }"
+        ));
+        assert!(f(
+            "fn b(v: Vec<i32>) -> i32 { let mut s = 0; for x in v { s += x; } s }"
+        ));
         assert!(f("fn c() -> i32 { loop { break 1; } }"));
         // Loop-light: no for/while/loop → not flagged.
-        assert!(!f("fn d(a: i32, b: i32) -> i32 { if b == 0 { 0 } else { a / b } }"));
+        assert!(!f(
+            "fn d(a: i32, b: i32) -> i32 { if b == 0 { 0 } else { a / b } }"
+        ));
         assert!(!f("fn e(v: Vec<i32>) -> i32 { v[0] }"));
         // `for`/`while` as substrings of identifiers must NOT false-match.
         assert!(!f("fn f(format: i32) -> i32 { format }"));
@@ -1159,9 +1305,7 @@ mod tests {
     #[test]
     fn type_has_string_sees_through_collections() {
         use super::type_has_string;
-        let has = |s: &str| {
-            type_has_string(&syn::parse_str(s).unwrap(), &no_types())
-        };
+        let has = |s: &str| type_has_string(&syn::parse_str(s).unwrap(), &no_types());
         assert!(has("Vec<String>"));
         assert!(has("Option<String>"));
         assert!(has("(String, i32)"));
@@ -1321,10 +1465,104 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_partial_kani_results_are_inconclusive_not_verified() {
+        use super::{classify, KaniMap, ParsedHarnessResult, Verdict};
+        let strict = KaniMap::new();
+        let real = KaniMap::new();
+        let d = std::env::temp_dir();
+        assert!(matches!(
+            classify("expected", &d, &strict, &real, LenHint::Vector),
+            Verdict::Inconclusive
+        ));
+
+        let mut strict = KaniMap::new();
+        strict.insert(
+            "expected".into(),
+            ParsedHarnessResult {
+                failed: false,
+                checks: vec![],
+                completed: false,
+            },
+        );
+        let mut real = KaniMap::new();
+        real.insert(
+            "expected".into(),
+            ParsedHarnessResult {
+                failed: false,
+                checks: vec![],
+                completed: false,
+            },
+        );
+        assert!(matches!(
+            classify("expected", &d, &strict, &real, LenHint::Vector),
+            Verdict::Inconclusive
+        ));
+    }
+
+    #[test]
+    fn strict_ok_but_real_failed_is_inconclusive() {
+        use super::{classify, KaniMap, ParsedHarnessResult, Verdict};
+        let mut strict = KaniMap::new();
+        let mut real = KaniMap::new();
+        strict.insert(
+            "expected".into(),
+            ParsedHarnessResult {
+                failed: false,
+                checks: vec![],
+                completed: true,
+            },
+        );
+        real.insert(
+            "expected".into(),
+            ParsedHarnessResult {
+                failed: true,
+                checks: vec!["attempt to divide by zero".into()],
+                completed: true,
+            },
+        );
+        let d = std::env::temp_dir();
+        assert!(matches!(
+            classify("expected", &d, &strict, &real, LenHint::Vector),
+            Verdict::Inconclusive
+        ));
+    }
+
+    #[test]
+    fn real_failed_without_checks_is_inconclusive() {
+        use super::{classify, KaniMap, ParsedHarnessResult, Verdict};
+        // Overflow-only strict failure would otherwise classify as UNGUARDED.
+        // A realistic failure with no parseable real checks must stay INCONCLUSIVE.
+        let mut strict = KaniMap::new();
+        let mut real = KaniMap::new();
+        strict.insert(
+            "g".into(),
+            ParsedHarnessResult {
+                failed: true,
+                checks: vec!["attempt to multiply with overflow".into()],
+                completed: true,
+            },
+        );
+        real.insert(
+            "g".into(),
+            ParsedHarnessResult {
+                failed: true,
+                checks: vec![],
+                completed: true,
+            },
+        );
+        let d = std::env::temp_dir();
+        assert!(matches!(
+            classify("g", &d, &strict, &real, LenHint::Vector),
+            Verdict::Inconclusive
+        ));
+    }
+
+    #[test]
     fn humanize_check_rewrites_kani_placeholder() {
         use super::humanize_check;
         // Kani's runtime-format placeholder becomes a readable panic description.
-        let placeholder = "This is a placeholder message; Kani doesn't support message formatted at runtime";
+        let placeholder =
+            "This is a placeholder message; Kani doesn't support message formatted at runtime";
         assert!(humanize_check(placeholder).contains("reachable panic"));
         assert!(!humanize_check(placeholder).contains("placeholder"));
         // Any other check text is passed through verbatim (trimmed).
@@ -1366,7 +1604,10 @@ mod tests {
     fn implausibly_large_usize_is_not_a_vector_length() {
         // An enum selector / unconstrained usize far exceeds the bound (3) — must NOT
         // be printed as a giant vector; show the raw number instead.
-        assert_eq!(interpret_val("9223372036854775807ul"), "9223372036854775807");
+        assert_eq!(
+            interpret_val("9223372036854775807ul"),
+            "9223372036854775807"
+        );
         assert_eq!(interpret_val("500ul"), "500"); // 500 > bound(3) → plain
     }
     #[test]
@@ -1382,9 +1623,12 @@ mod tests {
             "1 (usize → 1-char string)"
         );
         // Vector hint keeps the original noun (unchanged behavior / RESULTS.md).
-        assert_eq!(interpret_val_ctx("0ul", LenHint::Vector), "0 (usize → empty vector)");
+        assert_eq!(
+            interpret_val_ctx("0ul", LenHint::Vector),
+            "0 (usize → empty vector)"
+        );
         assert_eq!(interpret_val("0ul"), "0 (usize → empty vector)"); // default = Vector
-        // A function with both a string and a vec can't be disambiguated → neutral.
+                                                                      // A function with both a string and a vec can't be disambiguated → neutral.
         assert_eq!(
             interpret_val_ctx("0ul", LenHint::Ambiguous),
             "0 (usize → empty collection)"
@@ -1397,15 +1641,13 @@ mod tests {
     fn len_hint_reads_param_types() {
         let str_only: syn::ItemFn = syn::parse_str("fn f(s: &str) -> usize { 0 }").unwrap();
         assert!(matches!(len_hint_for(&str_only), LenHint::Str));
-        let string_owned: syn::ItemFn =
-            syn::parse_str("fn f(s: String) -> usize { 0 }").unwrap();
+        let string_owned: syn::ItemFn = syn::parse_str("fn f(s: String) -> usize { 0 }").unwrap();
         assert!(matches!(len_hint_for(&string_owned), LenHint::Str));
         let vec_only: syn::ItemFn = syn::parse_str("fn f(v: Vec<i32>) -> i32 { 0 }").unwrap();
         assert!(matches!(len_hint_for(&vec_only), LenHint::Vector));
         let slice_only: syn::ItemFn = syn::parse_str("fn f(v: &[i32]) -> i32 { 0 }").unwrap();
         assert!(matches!(len_hint_for(&slice_only), LenHint::Vector));
-        let both: syn::ItemFn =
-            syn::parse_str("fn f(s: String, v: &[i32]) -> i32 { 0 }").unwrap();
+        let both: syn::ItemFn = syn::parse_str("fn f(s: String, v: &[i32]) -> i32 { 0 }").unwrap();
         assert!(matches!(len_hint_for(&both), LenHint::Ambiguous));
         // No collections at all → Vector default (no usize tokens will appear anyway).
         let scalars: syn::ItemFn = syn::parse_str("fn f(a: i32, b: u8) -> i32 { 0 }").unwrap();
@@ -1588,7 +1830,7 @@ fn real_failures(checks: &[String]) -> Vec<String> {
         .collect()
 }
 
-type KaniMap = BTreeMap<String, (bool, Vec<String>)>;
+type KaniMap = BTreeMap<String, ParsedHarnessResult>;
 
 /// Dual-mode classify for one function from its strict+realistic Kani results.
 /// `hint` resolves `usize` witness tokens to the right noun (vector vs string).
@@ -1599,11 +1841,30 @@ fn classify(
     real: &KaniMap,
     hint: LenHint,
 ) -> Verdict {
-    let s = strict.get(name).cloned().unwrap_or((false, vec![]));
-    let r = real.get(name).cloned().unwrap_or((false, vec![]));
-    let s_real = real_failures(&s.1);
-    let r_real = real_failures(&r.1);
-    if !s.0 {
+    let Some(s) = strict.get(name) else {
+        return Verdict::Inconclusive;
+    };
+    let Some(r) = real.get(name) else {
+        return Verdict::Inconclusive;
+    };
+    // A parsed harness name alone is not proof it completed.  Missing terminal
+    // evidence is fail-closed: it can never become VERIFIED.
+    if !s.completed || !r.completed {
+        return Verdict::Inconclusive;
+    }
+    let s_real = real_failures(&s.checks);
+    let r_real = real_failures(&r.checks);
+    // Strict success with a realistic failure is an unstable split, never a pass.
+    if !s.failed && r.failed {
+        return Verdict::Inconclusive;
+    }
+    // Realistic reported failure but no parseable real checks (unwinding-only, or
+    // a failed flag with an empty check list). An overflow-only strict failure
+    // must not become UNGUARDED on incomplete realistic evidence.
+    if r.failed && r_real.is_empty() {
+        return Verdict::Inconclusive;
+    }
+    if !s.failed {
         Verdict::Verified
     } else if s_real.is_empty() {
         // strict failed only on unwinding assertions — couldn't fully check the loop
@@ -1638,7 +1899,8 @@ fn verify_file(src: &str, slot: usize) -> Vec<(String, Verdict)> {
         Err(e) => return vec![(String::new(), Verdict::Unsupported(e))],
     };
     let real_lib = build_all(src, true).unwrap().1;
-    let base = std::env::temp_dir().join(format!("cargo-vouch-{}-multi-{slot}", std::process::id()));
+    let base =
+        std::env::temp_dir().join(format!("cargo-vouch-{}-multi-{slot}", std::process::id()));
     let realistic_dir = base.join("realistic");
     // All harnesses share one Kani invocation, so a file with N functions needs a
     // bigger budget than a single one — else one slow function (Kani is slow on some
@@ -2074,16 +2336,24 @@ Docs: https://github.com/ss1738/cargo-vouch
                 std::process::exit(2);
             }
         };
-        let v = res.get(&name).cloned().unwrap_or((false, vec![]));
+        // Fail-closed: a missing entry or one that never reached a terminal
+        // VERIFICATION line (compiler crash, internal Kani error) is never treated
+        // as a pass — same rule `classify` applies to the dual-mode path.
+        let Some(v) = res.get(&name).cloned().filter(|v| v.completed) else {
+            println!(
+                "\n{Y}{B}⏱️  INCONCLUSIVE{X}  `{name}` — cargo-kani produced no verdict for this harness."
+            );
+            std::process::exit(2);
+        };
         println!();
-        if !v.0 {
+        if !v.failed {
             println!("{G}{B}✅ PROVEN{X}  `{name}`  {B}{expr}{X} holds for all inputs in bounds.");
             std::process::exit(0);
         }
         println!(
             "{R}{B}🔴 VIOLATED{X}  `{name}`  {B}{expr}{X} can be false (or the fn panics first):"
         );
-        for c in &v.1 {
+        for c in &v.checks {
             println!("     {R}• {c}{X}");
         }
         if let Some((_a, vals)) = counterexample(&dir, &name) {
