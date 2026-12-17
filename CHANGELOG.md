@@ -3,6 +3,25 @@
 All notable changes to `cargo-vouch`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is SemVer.
 
+## [0.4.2]
+
+### Fixed
+- **Fail-closed verdicts.** Missing or incomplete Kani output can no longer become
+  VERIFIED. A harness must emit a terminal `VERIFICATION` line; otherwise the
+  function is INCONCLUSIVE.
+- **Unstable strict/realistic splits stay INCONCLUSIVE.** Strict success with a
+  realistic failure, or a realistic failure with no parseable real checks, is
+  never reported as a pass.
+- **`--prove` on owned inputs.** The generated harness clones owned arguments
+  (`Vec`, `String`, …) into the call so a postcondition can still mention the
+  original input names, e.g. `result.len() == xs.len()`.
+- **Timeouts reap CBMC.** A timed-out `cargo kani` now kills the whole process
+  group, so leftover CBMC jobs cannot starve later proofs.
+
+### Changed
+- Per-mode timeout raised from 120s to 600s, with a 2400s whole-file cap, so
+  iterator reductions such as `spread` can finish instead of going INCONCLUSIVE.
+
 ## [0.4.1]
 
 ### Changed

@@ -74,7 +74,7 @@ fn to_roman(mut n: i32) -> String { let mut s = String::new(); while n >= 1000 {
 | 🔴 **BUG** | Panic reachable on ordinary input, with the exact triggering value. Fix it. |
 | 🟡 **UNGUARDED** | Only overflows at `i32::MAX/MIN`. Real, but adversarial. Add a guard. |
 | ✅ **VERIFIED** | Provably panic-free within bounds (Vec ≤ 3, values ≤ 1000). |
-| ⏱️ **INCONCLUSIVE** | Didn't finish in 120s/mode (too complex at the current bounds). Not a pass, not a bug. Exits `2`. |
+| ⏱️ **INCONCLUSIVE** | Didn't finish in 600s/mode (too complex at the current bounds). Not a pass, not a bug. Exits `2`. |
 | ⏭ **unsupported** | Uses a type outside v0 scope. Skipped cleanly, never a wrong answer. |
 
 `cargo-vouch` exits non-zero on a BUG, so it drops into CI as a gate.
@@ -94,7 +94,7 @@ function in parallel, prints a summary table, and exits `1` if any function has 
 
 ```console
 $ cargo-vouch src/
-cargo-vouch batch — 6 file(s), 3 workers, ≤120s/mode each
+cargo-vouch batch — 6 file(s), 3 workers, ≤600s/mode each
 
   dot_zip                🟡 UNGUARDED
   dot_index              🔴 BUG  ← 1 (usize → 1-element vector), -1, 0 (usize → empty vector)
@@ -241,8 +241,8 @@ makes every variant get verified). Tuple returns work in both default and `--pro
 (Vec ≤ 3, loops unwound ≤ 5). Idiomatic iterator chains verify fine
 (`.iter().map().filter().collect()`, `.fold()`, `.scan()`, `.enumerate()`, `.max_by_key()` all
 lower into the bounded model and don't path-explode), though heavy adapter chains are slow: an
-`.iter().max().unwrap()` alone measured about 116s. Past 120s/mode the tool reports
-INCONCLUSIVE instead of hanging.
+`.iter().max().unwrap()` plus `.min().unwrap()` in `spread` measured about 504s
+on Kani 0.67. Past 600s/mode the tool reports INCONCLUSIVE instead of hanging.
 
 **On strings.** `&str`/`String` catch the classic string panics (`.chars().next().unwrap()`,
 `.parse().unwrap()` on empty or malformed input), with a witness, at default settings (about 30
