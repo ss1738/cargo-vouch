@@ -184,8 +184,8 @@ fn realistic_cond(expr: &str, s: &str) -> Option<String> {
 }
 /// Per-mode wall-clock cap. Kani can run for minutes on adapter-heavy functions;
 /// past this we report ⏱️ INCONCLUSIVE rather than hang a CI job forever.
-/// 600s covers iterator reductions such as `.iter().max()/.min().unwrap()` on a
-/// bounded slice: measured ~504s for `spread` on Kani 0.67 / CBMC CaDiCaL.
+/// 600s covers a single iterator reduction such as `.iter().max().unwrap()` on a
+/// bounded slice: measured ~130s on Kani 0.67.
 const TIMEOUT_SECS: u64 = 600;
 /// Upper bound on a whole-file run's budget (per mode), so a big file stays bounded.
 /// Multi-function dogfood files share one `cargo kani` invocation, so the cap must
