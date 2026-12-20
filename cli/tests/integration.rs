@@ -78,6 +78,23 @@ fn prove_holds_and_violated() {
 
 #[test]
 #[ignore]
+fn batch_ignores_shared_cargo_target_dir() {
+    let a = fixture("batch-a", "fn a(v: Vec<i32>) -> i32 { v[0] }\n");
+    let b = fixture("batch-b", "fn b(x: i32) -> i32 { x }\n");
+    let shared = std::env::temp_dir().join("vouch-it-shared-target");
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-vouch"))
+        .args([&a, &b])
+        .env("CARGO_TARGET_DIR", &shared)
+        .output()
+        .expect("failed to run cargo-vouch");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("1 BUG"), "{text}");
+    assert!(text.contains("1 VERIFIED"), "{text}");
+}
+
+#[test]
+#[ignore]
 fn unbounded_loop_is_inconclusive_not_bug() {
     // (1..=n).product() needs ~n unwinds; at the default bound it can't finish → not a BUG.
     let f = fixture("fact", "fn f(n: i32) -> i32 { (1..=n).product() }\n");

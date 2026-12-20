@@ -1,4 +1,4 @@
-//! cargo-vouch — prove AI-generated Rust is panic-free (don't just test it).
+//! cargo-vouch — prove a loop-light Rust function is panic-free (don't just test it).
 //!
 //! Parses a `.rs` file with `syn`, auto-generates a Kani proof harness for every
 //! top-level function, runs bounded model checking in TWO modes (strict +
@@ -309,7 +309,7 @@ fn map_input(
         }
     }
     // &[int] / &mut [int] — bind a symbolic Vec and pass it by reference (a `&Vec`
-    // coerces to `&[T]`). Covers slice params, extremely common in AI Rust.
+    // coerces to `&[T]`).
     if let syn::Type::Reference(r) = ty {
         if let syn::Type::Slice(sl) = &*r.elem {
             let et = scalar_int(&sl.elem)?;
@@ -825,8 +825,11 @@ fn kill_kani_tree(child: &mut std::process::Child) {
 
 fn kani_output(dir: &PathBuf, timeout_secs: u64) -> Option<(String, bool)> {
     let mut cmd = Command::new("cargo");
+    // Every generated crate is named `vouch_multi`, so parallel batch runs sharing a
+    // user-wide CARGO_TARGET_DIR would overwrite each other's artifacts.
     cmd.arg("kani")
         .current_dir(dir)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1812,7 +1815,7 @@ fn emit_json(results: &[(&str, &Verdict)]) {
 fn humanize_check(msg: &str) -> String {
     let m = msg.trim();
     if m.contains("placeholder message") || m.contains("message formatted at runtime") {
-        return "reachable panic — unwrap/expect on Err/None, or a runtime-formatted panic!()"
+        return "reachable panic: unwrap/expect on Err/None, or a runtime-formatted panic!()"
             .to_string();
     }
     m.to_string()
@@ -2018,7 +2021,7 @@ fn batch(files: &[String], json: bool) -> i32 {
         .min(files.len().max(1));
     if !json {
         println!(
-            "{DIM}cargo-vouch batch — {} file(s), {workers} workers, ≤{TIMEOUT_SECS}s/mode each{X}\n",
+            "{DIM}cargo-vouch batch: {} file(s), {workers} workers, ≤{TIMEOUT_SECS}s/mode each{X}\n",
             files.len()
         );
     }
@@ -2126,7 +2129,7 @@ fn selftest() -> i32 {
         0
     } else {
         println!(
-            "{R}{B}FAIL{X} — the tool is NOT distinguishing known cases; DO NOT trust its results."
+            "{R}{B}FAIL{X}: the tool is NOT distinguishing known cases; DO NOT trust its results."
         );
         println!("     {DIM}Is Kani installed and set up?  cargo install --locked kani-verifier && cargo kani setup{X}");
         1
@@ -2148,32 +2151,32 @@ fn main() {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print!(
             "\
-cargo-vouch {ver} — prove AI-generated Rust is panic-free (don't just test it)
+cargo-vouch {ver}: prove a loop-light Rust function is panic-free
 
 USAGE:
-    cargo-vouch <file.rs>...             verify one file, or many (batch table)
+    cargo-vouch <file.rs | dir>...       verify one file, many files, or a directory
     cargo-vouch --prove '<expr>' <file>  prove a postcondition over `result`/inputs
     cargo-vouch --emit <file.rs>         print the generated Kani harness, don't run
     cargo-vouch --json <file.rs>...      machine-readable results (single or batch)
-    cargo-vouch --selftest               check Kani is wired correctly (trust guard)
+    cargo-vouch --selftest               check Kani is wired correctly
 
 OPTIONS:
     --bound N          max Vec/slice length to check (default 3)
-    --str-bound N      max &str/String length to check (default 1 — strings are costly)
+    --str-bound N      max &str/String length to check (default 1, strings are costly)
     --unwind N         loop unroll depth (default 5)
-    --str-unwind N     loop unroll depth for string harnesses (default 2 — strings are costly)
+    --str-unwind N     loop unroll depth for string harnesses (default 2)
     --fail-on <level>  which verdicts exit non-zero: bug (default) | unguarded | inconclusive
 
 VERDICTS:
-    🔴 BUG          panic reachable on ordinary input (exit 1) — with a witness
-    🟡 UNGUARDED    overflows only at i32::MAX/MIN — add a guard (exit 0)
+    🔴 BUG          panic reachable on ordinary input, with a witness (exit 1)
+    🟡 UNGUARDED    overflows only at i32::MAX/MIN; add a guard (exit 0)
     ✅ VERIFIED     provably panic-free within bounds (exit 0)
     ⏱️  INCONCLUSIVE didn't finish within {t}s/mode (exit 2)
-    ⏭  unsupported  a type outside v0 scope — skipped cleanly
+    ⏭  unsupported  a type outside the supported scope, skipped cleanly
 
-Supported params: scalar ints, f32/f64, Vec<int>, Option<int>, &[int]/&mut [int],
-                  &str/String, (int, int), and same-file structs whose fields are all
-                  of the above. Floats are checked for NaN / float-UB as well as panics.
+Supported params: scalar ints, bool, f32/f64, Vec<T> and Option<T> of supported types,
+                  &[int]/&mut [int], &str/String, int tuples, and same-file structs and
+                  enums built from these. Floats are checked for NaN / float-UB as well.
 Requires Kani: cargo install --locked kani-verifier && cargo kani setup
 Docs: https://github.com/ss1738/cargo-vouch
 ",
@@ -2331,7 +2334,7 @@ Docs: https://github.com/ss1738/cargo-vouch
             Some(r) => r,
             None => {
                 println!(
-                    "\n{Y}{B}⏱️  INCONCLUSIVE{X}  `{name}` — didn't finish within {TIMEOUT_SECS}s."
+                    "\n{Y}{B}⏱️  INCONCLUSIVE{X}  `{name}`  didn't finish within {TIMEOUT_SECS}s."
                 );
                 std::process::exit(2);
             }
@@ -2341,7 +2344,7 @@ Docs: https://github.com/ss1738/cargo-vouch
         // as a pass — same rule `classify` applies to the dual-mode path.
         let Some(v) = res.get(&name).cloned().filter(|v| v.completed) else {
             println!(
-                "\n{Y}{B}⏱️  INCONCLUSIVE{X}  `{name}` — cargo-kani produced no verdict for this harness."
+                "\n{Y}{B}⏱️  INCONCLUSIVE{X}  `{name}`  cargo-kani produced no verdict for this harness."
             );
             std::process::exit(2);
         };

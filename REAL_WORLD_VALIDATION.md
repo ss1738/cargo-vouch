@@ -1,66 +1,58 @@
-# Real-world validation: what cargo-vouch does on code it didn't choose
+# Real-world validation
 
-The dogfood in [`RESULTS.md`](RESULTS.md) is honest but *small and self-authored*.
-This is the unbiased test: two real crates pulled from crates.io, **not** written to
-suit the tool, run at default settings, every verdict reported.
+[RESULTS.md](RESULTS.md) covers small functions written for this repository. This page covers
+code that was not: two crates taken from crates.io and run at default settings. Every verdict
+is listed.
 
-Reproduce:
+## Setup
+
+The function bodies are copied verbatim into
+[`examples/realworld/`](examples/realworld/). Only the crate-level
+`#![doc = include_str!(...)]` attributes and test modules were removed, because they do not
+compile outside their crate.
 
 ```bash
-cargo new probe && cd probe
-cargo add roman levenshtein && cargo fetch
-# strip only the crate-level `#![doc = include_str!(...)]` / test modules (they don't
-# compile out of the crate); the function bodies are verbatim.
-cargo-vouch roman_api.rs      # the 5 library fns
-cargo-vouch lev.rs            # levenshtein(a, b)
+cargo-vouch examples/realworld/roman_api.rs   # roman 0.2.1, five public functions
+cargo-vouch examples/realworld/lev.rs         # levenshtein 1.0.5
 ```
 
-## Result: 6 / 6 functions → ⏱️ INCONCLUSIVE
+## Result: 6 of 6 INCONCLUSIVE
 
-| Crate | Function | Param types | Verdict |
+| Crate | Function | Parameters | Verdict |
 |---|---|---|---|
-| `roman-0.2.1` | `to(n: i32)` | scalar | ⏱️ INCONCLUSIVE |
-| `roman-0.2.1` | `to_lower(n: i32)` | scalar | ⏱️ INCONCLUSIVE |
-| `roman-0.2.1` | `from(txt: &str)` | string | ⏱️ INCONCLUSIVE |
-| `roman-0.2.1` | `from_lower(txt: &str)` | string | ⏱️ INCONCLUSIVE |
-| `roman-0.2.1` | `from_lax(txt: &str)` | string | ⏱️ INCONCLUSIVE |
-| `levenshtein-1.0.5` | `levenshtein(a: &str, b: &str)` | string, string | ⏱️ INCONCLUSIVE |
+| `roman` 0.2.1 | `to(n: i32)` | integer | ⏱️ INCONCLUSIVE |
+| `roman` 0.2.1 | `to_lower(n: i32)` | integer | ⏱️ INCONCLUSIVE |
+| `roman` 0.2.1 | `from(txt: &str)` | string | ⏱️ INCONCLUSIVE |
+| `roman` 0.2.1 | `from_lower(txt: &str)` | string | ⏱️ INCONCLUSIVE |
+| `roman` 0.2.1 | `from_lax(txt: &str)` | string | ⏱️ INCONCLUSIVE |
+| `levenshtein` 1.0.5 | `levenshtein(a: &str, b: &str)` | two strings | ⏱️ INCONCLUSIVE |
 
-**Zero verdicts.** Not one BUG, UNGUARDED, or VERIFIED on real code.
+No function received a BUG, UNGUARDED, or VERIFIED verdict. With cargo-vouch 0.4.2 and
+Kani 0.67, raising the bounds to `--unwind 20 --str-bound 8 --str-unwind 8` gave the same six
+INCONCLUSIVE results after 100 minutes.
 
-## Why, and why it is not a false verdict
+## Why
 
-The tool did the right thing: it returned INCONCLUSIVE, never a false ✅. The cause is
-the same in every case: real functions iterate, and bounded model checking unwinds
-loops only to a fixed shallow depth:
+Each of these functions loops a number of times that depends on its input, and bounded model
+checking only unrolls loops to a fixed depth:
 
-- `roman::to` runs `while n >= value { n -= value; out.push_str(name) }`, up to ~3999
-  iterations for a valid input. No practical unwind bound reaches that.
-- `roman::from_lax` iterates `txt.chars().rev()`, calls `to_ascii_uppercase()` (Unicode),
-  and scans the 7-element `ROMAN` table with `.iter().find()`, three nested sources of
-  unwinding. Even at `--str-unwind 8` it timed out (4 min) rather than complete.
-- `roman::from` / `from_lower` call `to`, inheriting its unbounded loop.
-- `levenshtein` builds `(1..).take(n).collect()` and runs nested char-iteration over a
-  `Vec` cache, the classic O(n·m) loop nest.
+- `roman::to` runs `while n >= value { n -= value; out.push_str(name) }`, up to about 3999
+  iterations for a valid input.
+- `roman::from_lax` iterates `txt.chars().rev()`, calls `to_ascii_uppercase()`, and searches a
+  seven-entry table with `.iter().find()`. Even with `--str-unwind 8` it timed out.
+- `roman::from` and `roman::from_lower` call `to` and inherit its loop.
+- `levenshtein` builds a cache with `(1..).take(n).collect()` and runs a nested loop over the
+  characters of both strings.
 
-Raising `--unwind` / `--str-unwind` doesn't rescue these: it just trades
-INCONCLUSIVE-by-instability for INCONCLUSIVE-by-timeout.
+Raising `--unwind` or `--str-unwind` does not help. It replaces an unstable result with a
+timeout, and both are reported as INCONCLUSIVE.
 
-## What this means for the tool's scope (honestly)
+## What this means
 
-cargo-vouch's demonstrated wins ([`RESULTS.md`](RESULTS.md)) are all **loop-light**
-functions: the bug lives in the *arithmetic, indexing, or an `unwrap`*, not behind deep
-iteration: divide-by-zero page math, empty-slice `unwrap`, `i32::MIN` overflow,
-`Option::unwrap()` on `None`, `parse().unwrap()` on empty input. That is a real and
-common bug class (a lot of AI-generated helper code is exactly this shape), and the tool
-catches it with a concrete witness that a test suite does not.
+cargo-vouch finds bugs that live in arithmetic, indexing, or an `unwrap`: division by zero,
+`unwrap` on an empty collection, `i32::MIN` overflow, `parse().unwrap()` on empty input. It is
+not a tool you can point at arbitrary Rust and expect a verdict. On parsers, string algorithms,
+and other code dominated by data-dependent loops, expect INCONCLUSIVE.
 
-But it is **not** a general "point it at any Rust function and get a verdict" tool. On
-iteration-heavy real code (parsers, string algorithms, anything with a data-dependent
-loop), expect ⏱️ INCONCLUSIVE. The honest headline is:
-
-> **cargo-vouch proves panic-freedom of loop-light functions. On functions dominated by
-> data-dependent or nested iteration, it reports INCONCLUSIVE, never a false pass, but
-> also no answer.**
-
-This is a reach limit of bounded model checking, not a defect in the classifier.
+The tool does not report a pass it could not prove. This is a limit of bounded model checking,
+not a classification error.

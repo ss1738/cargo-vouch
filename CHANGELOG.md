@@ -3,6 +3,21 @@
 All notable changes to `cargo-vouch`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is SemVer.
 
+## [0.4.3]
+
+### Fixed
+- **Batch mode with `CARGO_TARGET_DIR` set.** Parallel runs shared the user's target
+  directory and overwrote each other's build output, so every function came back
+  INCONCLUSIVE. Each Kani run now uses its own target directory.
+
+### Changed
+- Rewrote the README around what the tool does, its limits, and its exit codes. Removed the
+  out-of-date claim that floats are unsupported.
+- `--help` lists every supported parameter type, and the remaining em-dashes in batch,
+  self-test, `--prove`, and panic-check output are gone. No change to verdicts.
+- Repository cleanup: example inputs moved under `examples/`, prototype code and launch
+  material removed.
+
 ## [0.4.2]
 
 ### Fixed
@@ -54,6 +69,11 @@ All notable changes to `cargo-vouch`. Format loosely follows
   range). Measured on a 26-function embedded corpus this lifted definitive verdicts
   from 85% to 92% with zero INCONCLUSIVE (only genuine floats stay UNSUPPORTED).
 
+## [0.3.1]
+
+### Changed
+- README images use absolute URLs so they render on crates.io. No code change.
+
 ## [0.3.0]
 
 ### Added
@@ -82,8 +102,8 @@ All notable changes to `cargo-vouch`. Format loosely follows
 ## [0.2.0]
 
 The "usable on a real codebase" release. v0.1 verified one function for
-panic-freedom; v0.2 proves arbitrary postconditions, covers the common AI-Rust
-type shapes, and gates a whole directory in CI, without ever hanging or crying wolf.
+panic-freedom; v0.2 proves arbitrary postconditions, covers the common parameter
+types, and gates a whole directory in CI, without hanging or over-reporting.
 
 ### Added
 - **`--prove '<expr>'`**, prove a postcondition over `result` (and the input
